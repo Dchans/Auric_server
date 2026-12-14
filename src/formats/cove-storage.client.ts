@@ -17,7 +17,7 @@ export class CoveStorageClient {
   constructor() {
     const explicit = (process.env.COVE_API_URL || process.env.COVE_URL || '').trim();
     const isProd = process.env.NODE_ENV === 'production' || /^https:\/\//i.test(process.env.AUTH_API_URL || '');
-    const defaultUrl = isProd ? 'https://cove.storage.dchans.com' : 'http://cove-cove-1:3000';
+    const defaultUrl = isProd ? 'https://cove.dchans.com' : 'http://cove-cove-1:3000';
     this.baseUrl = (explicit || defaultUrl).replace(/\/+$/, '');
     this.serviceKey = process.env.COVE_SERVICE_KEY || 'auric-cove-internal-service-v1';
   }
