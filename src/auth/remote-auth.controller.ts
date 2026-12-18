@@ -1,8 +1,9 @@
-import {BadRequestException,Body,Controller,ForbiddenException,Header,HttpCode,HttpException,Post,Req,ServiceUnavailableException,UnauthorizedException} from '@nestjs/common';
+import {BadRequestException,Body,Controller,ForbiddenException,Header,HttpCode,Post,Req} from '@nestjs/common';
 import type {Request} from 'express';
 import {DatabaseService} from '../database/database.service';
 import {DevicesService} from '../devices/devices.service';
 import {EntitlementService} from '../security/entitlement.service';
+import { authenticateWithAuthApi, defaultAuthApiUrl } from './auth-api';
 
 @Controller('api/auth')
 export class RemoteAuthController {
@@ -19,12 +20,8 @@ export class RemoteAuthController {
     const name=body.browser_device_name??body.device_name??'Browser remote client';
     if(typeof name!=='string'||name.length>200||/[\x00-\x1f]/.test(name))throw new BadRequestException('Provide a valid browser device name.');
     await this.database.rateLimit('auric_remote_login_ip',req.ip??'local',30,900);
-    const authUrl=(process.env.AUTH_API_URL||'http://local-api-auth-1:3000').replace(/\/+$/,'');
-    let result:Response;
-    try{result=await fetch(`${authUrl}/auth/login`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({identifier:body.username.trim(),password:body.password}),signal:AbortSignal.timeout(10000),redirect:'error'});}catch{throw new ServiceUnavailableException('Authentication service is temporarily unavailable.');}
-    const auth=await result.json().catch(()=>null) as any;
-    if(!result.ok){if(result.status===429)throw new HttpException('Too many sign-in attempts. Try again later.',429);if(result.status>=500)throw new ServiceUnavailableException('Authentication service is temporarily unavailable.');throw new UnauthorizedException('Invalid username or password.');}
-    if(!auth?.user?.id||!auth.accessToken||!auth.refreshToken)throw new ServiceUnavailableException('Authentication service returned an invalid response.');
+    const authUrl = (process.env.AUTH_API_URL || defaultAuthApiUrl).replace(/\/+$/, '');
+    const auth = await authenticateWithAuthApi(authUrl, { identifier: body.username.trim(), password: body.password });
     const revoke=()=>fetch(`${authUrl}/auth/logout`,{method:'POST',headers:{Authorization:`Bearer ${auth.accessToken}`},signal:AbortSignal.timeout(5000)}).catch(()=>undefined);
     try{
       const {device}=await this.devices.registerOrGetDevice(auth.user.id,fingerprint.trim(),name,'browser');

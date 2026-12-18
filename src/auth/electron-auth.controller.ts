@@ -7,12 +7,14 @@ import {
   HttpStatus,
   Logger,
   Post,
+  ServiceUnavailableException,
   UnauthorizedException,
 } from '@nestjs/common';
 import { CredentialsService } from '../credentials/credentials.service';
 import { DatabaseService } from '../database/database.service';
 import { DevicesService } from '../devices/devices.service';
 import { EntitlementService } from '../security/entitlement.service';
+import { authenticateWithAuthApi, defaultAuthApiUrl } from './auth-api';
 
 interface ElectronLoginBody {
   username?: string;
@@ -29,25 +31,6 @@ interface ElectronLoginBody {
   browser?: string;
 }
 
-interface AuthApiResponse {
-  accessToken: string;
-  refreshToken: string;
-  tokenType: string;
-  expiresAt: string;
-  refreshExpiresAt: string;
-  user: {
-    id: string;
-    email: string;
-    username: string | null;
-    firstName: string | null;
-    lastName: string | null;
-    phoneNumber?: string | null;
-    role?: string;
-    emailVerified: boolean;
-    phoneVerified: boolean;
-  };
-}
-
 @Controller()
 export class ElectronAuthController {
   private readonly logger = new Logger(ElectronAuthController.name);
@@ -59,7 +42,7 @@ export class ElectronAuthController {
     private readonly credentialsService: CredentialsService,
     private readonly entitlementService: EntitlementService
   ) {
-    this.authApiUrl = (process.env.AUTH_API_URL || 'http://local-api-auth-1:3000').replace(/\/+$/, '');
+    this.authApiUrl = (process.env.AUTH_API_URL || defaultAuthApiUrl).replace(/\/+$/, '');
   }
 
   @Post(['api/auth/login/auric', 'auth/login/auric'])
@@ -68,48 +51,17 @@ export class ElectronAuthController {
     @Body() body: ElectronLoginBody,
     @Headers() headers: Record<string, string | undefined>
   ) {
-    const username = body.username?.trim();
-    const password = body.password;
+    const username = typeof body?.username === 'string' ? body.username.trim() : '';
+    const password = body?.password;
 
-    if (!username || !password) {
+    if (!username || typeof password !== 'string' || !password) {
       throw new BadRequestException('Username and password are required.');
     }
 
     // 1. Authenticate identity with Auth API
-    let authData: AuthApiResponse;
-    try {
-      const authRes = await fetch(`${this.authApiUrl}/auth/login`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: username, password }),
-      });
-
-      if (!authRes.ok) {
-        const errorJson = await authRes.json().catch(() => ({}));
-        throw new UnauthorizedException(errorJson.message || 'Invalid login or password.');
-      }
-
-      authData = (await authRes.json()) as AuthApiResponse;
-    } catch (err: any) {
-      if (err instanceof UnauthorizedException || err instanceof BadRequestException) {
-        throw err;
-      }
-      this.logger.error(`Auth API unreachable at ${this.authApiUrl}`, err);
-      // Fallback for local development or direct host connection
-      try {
-        const hostRes = await fetch('http://127.0.0.1:3000/auth/login', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ identifier: username, password }),
-        });
-        if (!hostRes.ok) throw new UnauthorizedException('Invalid login or password.');
-        authData = (await hostRes.json()) as AuthApiResponse;
-      } catch (fallbackErr: any) {
-        if (fallbackErr instanceof UnauthorizedException) throw fallbackErr;
-        throw new UnauthorizedException('Authentication service temporarily unavailable.');
-      }
-    }
-
+    // Host-run development can reach Auth on the port published by Docker.
+    const fallbackUrl = this.authApiUrl === defaultAuthApiUrl ? 'http://127.0.0.1:3000' : undefined;
+    const authData = await authenticateWithAuthApi(this.authApiUrl, { identifier: username, password }, fallbackUrl);
     const authUser = authData.user;
 
     // 2. Resolve permanent hardware fingerprint
@@ -190,7 +142,7 @@ export class ElectronAuthController {
 
     // 5. Approved Device Flow
     const [profileRes, subStatus] = await Promise.all([
-      this.database.getProfile(authUser as any),
+      this.database.getProfile(authUser),
       this.database.getSubscriptionStatus(authUser.id),
     ]);
     const shopProfile = profileRes.shopProfile;
@@ -228,8 +180,11 @@ export class ElectronAuthController {
         });
         credentials = await this.credentialsService.getDecryptedCredentials(authUser.id);
       }
-      dbPassword = credentials.dbPassword || '';
-      fileKey = credentials.filePassword || '';
+      if (!credentials.dbPassword || !credentials.filePassword) {
+        throw new ServiceUnavailableException('Auric could not load the shop database credentials.');
+      }
+      dbPassword = credentials.dbPassword;
+      fileKey = credentials.filePassword;
       this.logger.log(`Approved primary device ${device.id} logged in for user ${authUser.username}`);
     } else {
       this.logger.log(`Approved secondary device ${device.id} logged in for user ${authUser.username}`);
@@ -254,7 +209,7 @@ export class ElectronAuthController {
       },
       user: {
         id: authUser.id,
-        username: authUser.username,
+        username: authUser.username || authUser.email,
         email: authUser.email,
         phone: authUser.phoneNumber || '',
         shop_name: shopProfile?.shopName || authUser.username || '',
